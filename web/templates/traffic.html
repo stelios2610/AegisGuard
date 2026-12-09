@@ -1,0 +1,350 @@
+{% extends "base.html" %}
+{% block title %}Traffic Security{% endblock %}
+{% block page_title %}Traffic Security{% endblock %}
+{% set active = "traffic" %}
+
+{% block content %}
+
+<div class="card" style="margin-bottom:16px">
+  <div class="card-header">
+    <div>
+      <div class="card-title">Client traffic</div>
+      <div class="card-sub">These services stay off until you turn them on. A stopped IPS does not drop client traffic.</div>
+    </div>
+  </div>
+  <div class="grid grid-2">
+    <div>
+      <div class="card-title">Signature IPS</div>
+      <p class="text-muted">Suricata inspects LAN to WAN traffic. Mail, printers, RDP, and traffic to other sites are not queued.</p>
+      <button class="btn btn-success" onclick="setIps(true)">Download and enable</button>
+      <button class="btn btn-secondary" onclick="setIps(false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.ips_enabled else 'off' }} · process {{ 'running' if traffic.suricata_active else 'stopped' }}</div>
+      <p class="text-muted" style="margin-top:12px">IPS exempt ports skip Suricata and the address block. Use this for DNAT services on custom ports, for example an admin panel on 8444. Built-in mail ports stay exempt without listing them here.</p>
+      <input class="form-control" id="ips-exempt" value="{{ traffic.ips_exempt_tcp }}" placeholder="8444,8080">
+      <button class="btn btn-secondary" style="margin-top:8px" onclick="saveIpsExempt()">Save exempt ports</button>
+    </div>
+    <div>
+      <div class="card-title">URL categories</div>
+      <p class="text-muted">Malware, phishing, adult, gambling, social, anonymizers, and peer-to-peer, but only for the categories still enabled in Web Filter. A category turned off there, or a domain set to ALLOW, stays open. With HTTPS inspection on, a blocked name is not opened after the firewall certificate.</p>
+      <button class="btn btn-success" onclick="setCategories(true)">Download and enable</button>
+      <button class="btn btn-secondary" onclick="setCategories(false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.categories_enabled else 'off' }}</div>
+    </div>
+    <div>
+      <div class="card-title">Download antivirus</div>
+      <p class="text-muted">ClamAV scans files Suricata stores from client downloads. It does not scan traffic that stays encrypted.</p>
+      <button class="btn btn-success" onclick="setAv(true)">Download and enable</button>
+      <button class="btn btn-secondary" onclick="setAv(false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.av_enabled else 'off' }}</div>
+    </div>
+    <div>
+      <div class="card-title">HTTPS inspection</div>
+      <p class="text-muted">On the main LAN, public HTTPS is shown this firewall certificate. A computer with the CA installed opens the page. A computer without it is warned. Google, Microsoft, Apple, the banks, and the guest network keep the real certificate. A Web Filter block does not open the real site. <a href="/api/traffic/ca">Download CA</a></p>
+      <label style="display:block;margin:8px 0"><input type="checkbox" id="tls-confirm"> I confirm clients will install the firewall CA</label>
+      <button class="btn btn-danger" onclick="setTls(true)">Download and enable</button>
+      <button class="btn btn-secondary" onclick="setTls(false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.tls_enabled else 'off' }}</div>
+      <p class="text-muted" style="margin-top:12px">Excluded devices skip inspection. Add the camera and the phone that opens its app, one IPv4 address per line. The app does not accept the firewall certificate.</p>
+      <textarea class="form-control" id="tls-exclude" rows="4" placeholder="192.168.0.40">{{ traffic.tls_exclude }}</textarea>
+      <button class="btn btn-secondary" style="margin-top:8px" onclick="saveTlsExclude()">Save exclusions</button>
+    </div>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:16px">
+  <div class="card-header">
+    <div>
+      <div class="card-title">Deeper inspection</div>
+      <div class="card-sub">These stay off until you enable them. They are not a FortiGuard feed.</div>
+    </div>
+  </div>
+  <div class="grid grid-2">
+    <div>
+      <div class="card-title">Threat signatures</div>
+      <p class="text-muted">Downloads the Emerging Threats open rules and loads them into Suricata. Enable Signature IPS as well.</p>
+      <button class="btn btn-success" onclick="setFlag('/api/traffic/signatures', true)">Download and enable</button>
+      <button class="btn btn-secondary" onclick="setFlag('/api/traffic/signatures', false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.signatures_enabled else 'off' }}</div>
+    </div>
+    <div>
+      <div class="card-title">Application identification</div>
+      <p class="text-muted">Names applications on LAN to WAN traffic. This records them. It does not block them.</p>
+      <button class="btn btn-success" onclick="setFlag('/api/traffic/appid', true)">Enable</button>
+      <button class="btn btn-secondary" onclick="setFlag('/api/traffic/appid', false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.appid_enabled else 'off' }}</div>
+    </div>
+    <div>
+      <div class="card-title">HTTPS categories</div>
+      <p class="text-muted">Uses the downloaded category domains on the TLS server name. Needs URL categories and HTTPS inspection.</p>
+      <button class="btn btn-success" onclick="setFlag('/api/traffic/https-categories', true)">Enable</button>
+      <button class="btn btn-secondary" onclick="setFlag('/api/traffic/https-categories', false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.https_categories_enabled else 'off' }}</div>
+    </div>
+    <div>
+      <div class="card-title">Antivirus on decrypted HTTPS</div>
+      <p class="text-muted">ClamAV scans a downloaded file after HTTPS inspection, before the browser saves it. A file over 20 MB is not held. Needs HTTPS inspection.</p>
+      <button class="btn btn-success" onclick="setFlag('/api/traffic/av-decrypt', true)">Enable</button>
+      <button class="btn btn-secondary" onclick="setFlag('/api/traffic/av-decrypt', false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.av_decrypt_enabled else 'off' }}</div>
+    </div>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:16px">
+  <div class="card-header">
+    <div>
+      <div class="card-title">Closer to pfSense</div>
+      <div class="card-sub">Off until you enable each one. Nothing here changes traffic on Apply by itself.</div>
+    </div>
+  </div>
+  <div class="grid grid-2">
+    <div>
+      <div class="card-title">Inspect chosen interfaces</div>
+      <p class="text-muted">Default stays LAN to WAN. Enable this to inspect the interfaces you name, including VLAN to VLAN.</p>
+      <input class="form-control" id="scope-ifaces" value="{{ traffic.ips_ifaces }}" placeholder="eth1, eth2">
+      <button class="btn btn-success" onclick="setScope(true)">Enable</button>
+      <button class="btn btn-secondary" onclick="setScope(false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.scope_enabled else 'off' }}</div>
+    </div>
+    <div>
+      <div class="card-title">Signature mode</div>
+      <p class="text-muted">Serious malware and exploit rules drop. The rest only record. Choose alert or drop here to cover every rule. A sid can be disabled. If Suricata stops, traffic continues.</p>
+      <select class="form-control" id="sig-mode"><option value="alert" selected>alert</option><option value="drop">drop</option></select>
+      <input class="form-control" id="sig-sid" placeholder="sid to disable">
+      <button class="btn btn-success" onclick="setSigMode(true)">Enable mode</button>
+      <button class="btn btn-secondary" onclick="setSigMode(false)">Disable mode</button>
+      <button class="btn btn-secondary" onclick="disableSid()">Disable sid</button>
+      <button class="btn btn-secondary" onclick="setSigAuto(true)">Auto-update</button>
+      <button class="btn btn-secondary" onclick="setSigAuto(false)">Stop auto-update</button>
+      <div class="text-muted" style="margin-top:8px">Mode: {{ traffic.sig_mode if traffic.sig_mode_enabled else 'off' }} · Auto-update: {{ 'on' if traffic.sig_autoupdate else 'off' }}</div>
+    </div>
+    <div>
+      <div class="card-title">Larger block lists</div>
+      <p class="text-muted">Raises the domain cap to 100000 and adds Spamhaus DROP addresses. Needs URL categories.</p>
+      <button class="btn btn-success" onclick="setLists(true, true)">Download and enable</button>
+      <button class="btn btn-secondary" onclick="setLists(false, false)">Disable</button>
+      <div class="text-muted" style="margin-top:8px">Status: {{ 'on' if traffic.lists_extended else 'off' }} · Domains {{ traffic.lists_domains }} · IPs {{ traffic.lists_ips }} · {{ traffic.lists_updated or 'not updated' }}</div>
+    </div>
+    <div>
+      <div class="card-title">Traffic picture and protocols</div>
+      <p class="text-muted">Graphs per interface and top talkers. Protocol identification uses Suricata’s application layer and only alerts.</p>
+      <button class="btn btn-success" onclick="setStats(true)">Enable graphs</button>
+      <button class="btn btn-secondary" onclick="setStats(false)">Disable graphs</button>
+      <button class="btn btn-success" onclick="setFlag('/api/traffic/protoid', true)">Enable protocols</button>
+      <button class="btn btn-secondary" onclick="setFlag('/api/traffic/protoid', false)">Disable protocols</button>
+      <pre id="traffic-picture" class="text-muted" style="margin-top:8px;white-space:pre-wrap">Graphs: {{ 'on' if traffic.stats_enabled else 'off' }} · Protocols: {{ 'on' if traffic.protoid_enabled else 'off' }}</pre>
+      <button class="btn btn-secondary btn-sm" onclick="loadPicture()">Refresh picture</button>
+    </div>
+  </div>
+</div>
+
+<div class="grid grid-2" style="margin-bottom:16px">
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <div class="card-title">Measured throughput</div>
+        <div class="card-sub">One second of real interface counters on this firewall. This is not a lab IPS rating.</div>
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick="measure()">Measure</button>
+    </div>
+    <div id="measure-out" class="text-muted">No measurement yet.</div>
+  </div>
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <div class="card-title">Blocked traffic</div>
+        <div class="card-sub">{{ report.total }} recent threat events</div>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Reason</th><th>Count</th></tr></thead>
+      <tbody>
+        {% for name, count in report.by_rule %}
+        <tr><td>{{ name }}</td><td>{{ count }}</td></tr>
+        {% else %}
+        <tr><td colspan="2" class="text-muted">Nothing blocked yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <div>
+      <div class="card-title">Other firewalls</div>
+      <div class="card-sub">Read-only health. This page does not push policy to other nodes.</div>
+    </div>
+    <button class="btn btn-secondary btn-sm" onclick="refreshFleet()">Refresh health</button>
+    <button class="btn btn-success btn-sm" onclick="pushPolicy()">Push policy</button>
+  </div>
+  <div class="text-muted" style="margin-bottom:8px">This firewall's token: <span id="local-token" class="font-mono">loading</span></div>
+  <div class="btn-group" style="margin-bottom:12px">
+    <input class="form-control" id="node-name" placeholder="Name" style="max-width:160px">
+    <input class="form-control" id="node-url" placeholder="https://other-firewall:8080" style="max-width:280px">
+    <input class="form-control" id="node-token" placeholder="Token from the other firewall" style="max-width:280px">
+    <button class="btn btn-success" onclick="addNode()">Add</button>
+  </div>
+  <table>
+    <thead><tr><th>Name</th><th>Address</th><th></th></tr></thead>
+    <tbody id="fleet-body">
+      {% for node in nodes %}
+      <tr>
+        <td>{{ node.name }}</td>
+        <td class="font-mono">{{ node.base_url }}</td>
+        <td><button class="btn btn-secondary btn-sm" onclick="deleteNode({{ node.id }})">Remove</button></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="3" class="text-muted">No other firewalls.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <pre id="fleet-health" class="text-muted" style="margin-top:12px;white-space:pre-wrap"></pre>
+</div>
+
+<script>
+async function setScope(enabled) {
+  try {
+    const data = await POST('/api/traffic/scope', {enabled, ifaces: document.getElementById('scope-ifaces').value});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 600);
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setSigMode(enabled) {
+  try {
+    const data = await POST('/api/traffic/sig-mode', {enabled, mode: document.getElementById('sig-mode').value});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function disableSid() {
+  try {
+    await POST('/api/traffic/sig-override', {sid: document.getElementById('sig-sid').value, mode: 'disable'});
+    toast('Sid saved', 'success');
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setSigAuto(enabled) {
+  try {
+    const data = await POST('/api/traffic/sig-autoupdate', {enabled});
+    toast(data.message || 'Saved', 'success');
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setLists(enabled, autoupdate) {
+  try {
+    const data = await POST('/api/traffic/lists', {enabled, autoupdate});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 600);
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setStats(enabled) {
+  try {
+    const data = await POST('/api/traffic/stats', {enabled});
+    toast(data.message || 'Saved', 'success');
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function loadPicture() {
+  try {
+    const data = await GET('/api/traffic/picture');
+    const lines = (data.talkers || []).map(row => row.ip + ' ' + row.count);
+    document.getElementById('traffic-picture').textContent =
+      'Samples ' + (data.samples || []).length + '\n' + (lines.join('\n') || 'No talkers yet.');
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setFlag(url, enabled) {
+  try {
+    const data = await POST(url, {enabled});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 600);
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function pushPolicy() {
+  try {
+    const data = await POST('/api/fleet/push', {});
+    const lines = (data.nodes || []).map(node => node.name + ': ' + (node.ok ? 'policy sent' : node.error));
+    document.getElementById('fleet-health').textContent = lines.join('\n') || 'No nodes.';
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setIps(enabled) {
+  try {
+    if (enabled) toast('Downloading Suricata, then enabling it', 'info');
+    const data = await POST('/api/traffic/ips', {enabled});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 600);
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function saveIpsExempt() {
+  try {
+    const data = await POST('/api/traffic/ips-exempt', {ports: document.getElementById('ips-exempt').value});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 600);
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setCategories(enabled) {
+  try {
+    const data = await POST('/api/traffic/categories', {enabled});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 600);
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setAv(enabled) {
+  try {
+    if (enabled) toast('Downloading ClamAV, then enabling it', 'info');
+    const data = await POST('/api/traffic/av', {enabled});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 600);
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function saveTlsExclude() {
+  try {
+    const data = await POST('/api/traffic/tls-exclude', {addresses: document.getElementById('tls-exclude').value});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function setTls(enabled) {
+  try {
+    if (enabled) toast('Enabling internet HTTPS inspection', 'info');
+    const data = await POST('/api/traffic/tls', {enabled, confirm: document.getElementById('tls-confirm').checked});
+    toast(data.message || 'Saved', data.status === 'ok' ? 'success' : 'error');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 600);
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function measure() {
+  const box = document.getElementById('measure-out');
+  box.textContent = 'Measuring...';
+  try {
+    const data = await POST('/api/traffic/measure', {});
+    if (data.status !== 'ok') { box.textContent = data.message; return; }
+    box.textContent = Object.entries(data.interfaces).map(([name, rate]) =>
+      name + '  in ' + rate.rx_mbps + ' Mbps  out ' + rate.tx_mbps + ' Mbps').join('\n') || 'No interfaces.';
+  } catch (err) { box.textContent = err.message; }
+}
+async function loadToken() {
+  try {
+    const data = await GET('/api/fleet');
+    document.getElementById('local-token').textContent = data.local_token;
+  } catch (err) { document.getElementById('local-token').textContent = err.message; }
+}
+async function addNode() {
+  try {
+    await POST('/api/fleet', {
+      name: document.getElementById('node-name').value,
+      base_url: document.getElementById('node-url').value,
+      token: document.getElementById('node-token').value,
+    });
+    location.reload();
+  } catch (err) { toast(err.message, 'error'); }
+}
+async function deleteNode(id) {
+  try { await DELETE('/api/fleet/' + id); location.reload(); }
+  catch (err) { toast(err.message, 'error'); }
+}
+async function refreshFleet() {
+  const box = document.getElementById('fleet-health');
+  box.textContent = 'Checking...';
+  try {
+    const data = await GET('/api/fleet/status');
+    box.textContent = data.nodes.map(node => node.name + ': ' + (node.ok ? JSON.stringify(node.health) : node.error)).join('\n') || 'No nodes.';
+  } catch (err) { box.textContent = err.message; }
+}
+loadToken();
+</script>
+{% endblock %}

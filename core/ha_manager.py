@@ -1,0 +1,1303 @@
+"""High Availability Manager — VRRP via keepalived + config sync.
+
+Architecture:
+  - Two FGUARD nodes: MASTER (priority 100) and BACKUP (priority 90)
+  - keepalived manages VRRP: Virtual IP floats to active MASTER
+  - On failover, BACKUP becomes MASTER and takes the Virtual IP
+  - Config sync: MASTER periodically rsyncs its config/DB to BACKUP
+  - On MASTER Save, SSH host key and login trust are established automatically
+"""
+import os
+import base64
+import hmac
+import ipaddress
+import json
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from db import database
+from core.platform import IS_LINUX, run
+
+KEEPALIVED_CONF = "/etc/keepalived/keepalived.conf"
+KEEPALIVED_D    = "/etc/keepalived/keepalived.d"
+NOTIFY_SCRIPT   = "/etc/keepalived/fguard-notify.sh"
+CHECK_SCRIPT    = "/etc/keepalived/fguard-ha-check.sh"
+KNOWN_HOSTS     = "/etc/fguard/ha_known_hosts"
+SSH_DIR         = "/root/.ssh"
+SSH_KEY_PATH    = os.path.join(SSH_DIR, "id_ed25519")
+SSH_PUB_PATH    = SSH_KEY_PATH + ".pub"
+AUTHORIZED_KEYS = os.path.join(SSH_DIR, "authorized_keys")
+HOST_KEY_TYPES = {
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+}
+DEFAULT_VRRP_PASSWORD = "AegisHA"
+HA_TRUST_MARKER = "fguard-ha-master"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# keepalived config generation
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def write_keepalived_config():
+    """Generate /etc/keepalived/keepalived.conf from DB settings."""
+    cfg = database.get_ha_config()
+    if not cfg or not cfg.get("enabled"):
+        return False, "HA not enabled"
+
+    role        = cfg.get("role", "MASTER")
+    iface       = cfg.get("interface", "eth1")
+    vip         = cfg.get("virtual_ip", "")
+    vip_mask    = cfg.get("virtual_ip_mask", 24)
+    wan_iface   = (cfg.get("wan_interface") or "").strip()
+    wan_vip     = (cfg.get("wan_virtual_ip") or "").strip()
+    wan_mask    = int(cfg.get("wan_virtual_ip_mask") or 24)
+    if wan_vip and not wan_iface:
+        wan_iface = (database.get_setting("wan_interface", "") or "").strip()
+        if wan_iface:
+            database.save_ha_config(wan_interface=wan_iface)
+    router_id   = int(cfg.get("router_id", 51) or 51)
+    priority    = cfg.get("priority", 100)
+    advert      = cfg.get("advert_interval", 1)
+    auth_pass   = (cfg.get("auth_pass") or "").strip()
+    preempt     = "preempt" if cfg.get("preempt", 1) else "nopreempt"
+
+    if not vip:
+        return False, "Virtual IP is required"
+    if not auth_pass or auth_pass == DEFAULT_VRRP_PASSWORD:
+        return False, "Set a VRRP auth password on both nodes before starting HA"
+    if wan_vip and not wan_iface:
+        return False, "WAN interface is required when WAN Virtual IP is set"
+    if wan_vip:
+        try:
+            ipaddress.ip_address(wan_vip)
+        except ValueError:
+            return False, "WAN Virtual IP must be an IPv4 address"
+        if wan_mask < 1 or wan_mask > 32:
+            return False, "WAN VIP prefix must be 1-32"
+        wan_rid = router_id + 1
+        if wan_rid > 255:
+            wan_rid = max(1, router_id - 1)
+        if wan_rid == router_id:
+            return False, "Cannot derive a second VRRP router id for WAN VIP"
+
+    for path in (KEEPALIVED_CONF, CHECK_SCRIPT, NOTIFY_SCRIPT):
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+    _write_check_script()
+    _write_notify_script()
+
+    wan_block = ""
+    if wan_vip and wan_iface:
+        # Second VRRP instance on WAN — shared external IP for inbound VPN.
+        # Notify stays on the LAN instance only so activate/demote runs once.
+        wan_block = f"""
+vrrp_instance AEGIS_HA_WAN {{
+    state {role}
+    interface {wan_iface}
+    virtual_router_id {wan_rid}
+    priority {priority}
+    advert_int {advert}
+    {preempt}
+
+    authentication {{
+        auth_type PASS
+        auth_pass {auth_pass[:8]}
+    }}
+
+    virtual_ipaddress {{
+        {wan_vip}/{wan_mask}
+    }}
+
+    track_script {{
+        chk_fguard
+    }}
+}}
+"""
+
+    conf = f"""# FGUARD HA — keepalived config
+# Generated: {datetime.now().isoformat()}
+# Role: {role}
+
+global_defs {{
+    router_id FGUARD_{role}
+    script_user root
+    enable_script_security
+}}
+
+vrrp_script chk_fguard {{
+    script "{CHECK_SCRIPT}"
+    interval 2
+    weight -20
+    fall 2
+    rise 2
+}}
+
+vrrp_instance AEGIS_HA {{
+    state {role}
+    interface {iface}
+    virtual_router_id {router_id}
+    priority {priority}
+    advert_int {advert}
+    {preempt}
+
+    authentication {{
+        auth_type PASS
+        auth_pass {auth_pass[:8]}
+    }}
+
+    virtual_ipaddress {{
+        {vip}/{vip_mask}
+    }}
+
+    track_script {{
+        chk_fguard
+    }}
+
+    notify "{NOTIFY_SCRIPT}"
+}}
+{wan_block}
+"""
+
+    try:
+        with open(KEEPALIVED_CONF, "w") as f:
+            f.write(conf)
+        return True, KEEPALIVED_CONF
+    except Exception as e:
+        return False, str(e)
+
+
+def _write_check_script():
+    """Health check accepts either fguard or aegisguard as the live unit."""
+    script = """#!/bin/bash
+# FGUARD HA health check for keepalived.
+# Older installs run as aegisguard; newer ones as fguard.
+if systemctl is-active --quiet fguard; then
+    exit 0
+fi
+if systemctl is-active --quiet aegisguard; then
+    exit 0
+fi
+exit 1
+"""
+    try:
+        with open(CHECK_SCRIPT, "w") as f:
+            f.write(script)
+        os.chmod(CHECK_SCRIPT, 0o755)
+    except Exception:
+        pass
+
+
+def _write_notify_script():
+    """Write the VRRP state-change notification script."""
+    script = """#!/bin/bash
+# FGUARD VRRP notify script
+# Called by keepalived on state change
+# Args: $1=instance $2=state $3=priority
+
+TYPE=$1
+NAME=$2
+STATE=$3
+ROOT=/opt/fguard
+[ -d /opt/aegisguard ] && [ ! -d /opt/fguard ] && ROOT=/opt/aegisguard
+[ -L /opt/fguard ] && ROOT=/opt/fguard
+
+start_firewall() {
+    if systemctl list-unit-files aegisguard.service >/dev/null 2>&1 && \
+       systemctl is-enabled --quiet aegisguard 2>/dev/null; then
+        systemctl start aegisguard 2>/dev/null || true
+    else
+        systemctl start fguard 2>/dev/null || true
+        systemctl start aegisguard 2>/dev/null || true
+    fi
+}
+
+logger -t fguard-ha "VRRP transition: $NAME -> $STATE"
+
+PY=python3
+[ -x "$ROOT/venv/bin/python" ] && PY="$ROOT/venv/bin/python"
+
+run_ha_hook() {
+    local fn="$1"
+    ( cd "$ROOT" && "$PY" -c "
+import sys
+sys.path.insert(0, '$ROOT')
+from core.ha_manager import $fn
+$fn()
+" ) 2>&1 | logger -t fguard-ha || true
+}
+
+case "$STATE" in
+    MASTER)
+        # We became master — firewall, VLANs, and VPNs come up here
+        start_firewall
+        systemctl start dnsmasq 2>/dev/null
+        # Re-apply NAT masquerade
+        iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE 2>/dev/null || true
+        run_ha_hook activate_failover_services
+        ;;
+    BACKUP)
+        run_ha_hook demote_failover_services
+        ;;
+    FAULT)
+        run_ha_hook demote_failover_services
+        ;;
+esac
+"""
+    try:
+        with open(NOTIFY_SCRIPT, "w") as f:
+            f.write(script)
+        os.chmod(NOTIFY_SCRIPT, 0o755)
+    except Exception:
+        pass
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# keepalived service control
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _resolve_wan_iface(cfg=None):
+    """WAN NIC for the floating VIP — DB, settings, then default route."""
+    cfg = cfg or database.get_ha_config() or {}
+    wan_iface = (cfg.get("wan_interface") or "").strip()
+    if wan_iface:
+        return wan_iface
+    wan_iface = (database.get_setting("wan_interface", "") or "").strip()
+    if wan_iface:
+        return wan_iface
+    try:
+        ok, out, _ = run(["ip", "route", "show", "default"], timeout=3)
+        tokens = (out or "").split()
+        if "dev" in tokens:
+            return tokens[tokens.index("dev") + 1]
+    except Exception:
+        pass
+    return ""
+
+
+def keepalived_has_wan_instance():
+    """True when keepalived.conf already contains the WAN VRRP block."""
+    try:
+        with open(KEEPALIVED_CONF, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        return "AEGIS_HA_WAN" in text
+    except Exception:
+        return False
+
+
+def reload_keepalived_config():
+    """Rewrite keepalived.conf (incl. WAN VIP) and reload the daemon."""
+    if not IS_LINUX:
+        return False, "HA requires Linux"
+    cfg = database.get_ha_config() or {}
+    wan_vip = (cfg.get("wan_virtual_ip") or "").strip()
+    if wan_vip and not (cfg.get("wan_interface") or "").strip():
+        resolved = _resolve_wan_iface(cfg)
+        if resolved:
+            database.save_ha_config(wan_interface=resolved)
+    ok, msg = write_keepalived_config()
+    if not ok:
+        return False, msg
+    ok_r, out, err = run(["systemctl", "reload", "keepalived"], timeout=20)
+    if not ok_r:
+        ok_r, out, err = run(["systemctl", "restart", "keepalived"], timeout=30)
+    if not ok_r:
+        return False, err or out or "keepalived reload failed"
+    return True, "keepalived reloaded"
+
+
+def ensure_wan_vip_on_active():
+    """After becoming MASTER, make sure the WAN VIP is configured and present.
+
+    BACKUP often had LAN VRRP only — Sync wrote wan_virtual_ip into the DB but
+    keepalived.conf was never regenerated, so failover held LAN VIP and left
+    WAN VIP Not holding (inbound VPN/mail via ISP forward died).
+    """
+    if not IS_LINUX:
+        return False, "not linux"
+    cfg = database.get_ha_config() or {}
+    wan_vip = (cfg.get("wan_virtual_ip") or "").strip()
+    if not wan_vip:
+        return True, "no wan vip"
+    wan_iface = _resolve_wan_iface(cfg)
+    if not wan_iface:
+        return False, "WAN interface unknown for WAN VIP"
+    if not (cfg.get("wan_interface") or "").strip():
+        database.save_ha_config(wan_interface=wan_iface)
+    ok, msg = reload_keepalived_config()
+    if not ok:
+        database.add_log("WARN", details="HA WAN VIP keepalived reload: %s" % msg)
+    # Give VRRP a moment to place the address.
+    for _ in range(8):
+        ok_a, out_a, _ = run(["ip", "addr", "show"])
+        if wan_vip in (out_a or ""):
+            return True, "wan vip held"
+        time.sleep(0.4)
+    # Last resort: we already own the LAN VIP / became MASTER — pin WAN VIP
+    # so ISP forwards keep working even if the WAN VRRP instance was missing.
+    lan_vip = (cfg.get("virtual_ip") or "").strip()
+    ok_a, out_a, _ = run(["ip", "addr", "show"])
+    addrs = out_a or ""
+    # Only force-pin WAN VIP when this node already owns the LAN VIP (active).
+    if lan_vip and lan_vip not in addrs:
+        return False, "not active for wan vip"
+    wan_mask = int(cfg.get("wan_virtual_ip_mask") or 24)
+    run(["ip", "addr", "add", "%s/%s" % (wan_vip, wan_mask), "dev", wan_iface], timeout=10)
+    run([
+        "bash", "-lc",
+        "command -v arping >/dev/null && arping -c 2 -A -I %s %s || true" % (wan_iface, wan_vip),
+    ], timeout=10)
+    ok_a, out_a, _ = run(["ip", "addr", "show"])
+    if wan_vip in (out_a or ""):
+        database.add_log(
+            "WARN",
+            details="HA: forced WAN VIP %s on %s after failover" % (wan_vip, wan_iface),
+        )
+        return True, "wan vip forced"
+    return False, "wan vip still missing"
+
+
+def apply_ha():
+    """Write config and reload keepalived (auto-installs if missing)."""
+    if not IS_LINUX:
+        return False, "HA requires Linux"
+
+    cfg = database.get_ha_config()
+    # MASTER keeps the backup looking like itself (policy clone).
+    if (cfg.get("role") or "") == "MASTER":
+        database.set_setting("ha_full_policy", "1")
+        if not cfg.get("sync_enabled"):
+            database.save_ha_config(sync_enabled=1)
+        if not (cfg.get("sync_peer") or "").strip() and (cfg.get("peer_ip") or "").strip():
+            database.save_ha_config(sync_peer=(cfg.get("peer_ip") or "").strip())
+
+    if (cfg.get("wan_virtual_ip") or "").strip() and not (cfg.get("wan_interface") or "").strip():
+        resolved = _resolve_wan_iface(cfg)
+        if resolved:
+            database.save_ha_config(wan_interface=resolved)
+
+    ok, msg = write_keepalived_config()
+    if not ok:
+        return False, msg
+
+    # Auto-install keepalived if not present
+    ok2, _, _ = run(["which", "keepalived"])
+    if not ok2:
+        database.add_log("INFO", details="HA: installing keepalived...")
+        ok_inst, _, err_inst = run(["apt-get", "install", "-y", "keepalived"], timeout=120)
+        if not ok_inst:
+            return False, f"Failed to install keepalived: {err_inst}"
+
+    # Session sync package for open connections across failover.
+    ok_ct, _, _ = run(["which", "conntrackd"])
+    if not ok_ct:
+        database.add_log("INFO", details="HA: installing conntrackd...")
+        run(["apt-get", "install", "-y", "conntrackd"], timeout=120)
+
+    run(["systemctl", "enable", "keepalived"])
+    ok3, out, err = run(["systemctl", "restart", "keepalived"])
+    if ok3:
+        database.add_log("INFO", details="HA keepalived started/reloaded")
+        cfg = database.get_ha_config()
+        _start_session_sync(cfg)
+        # Cluster-only: SSL replies must use the WAN VIP once keepalived holds it.
+        wan_vip = (cfg.get("wan_virtual_ip") or "").strip()
+        if cfg.get("enabled") and wan_vip and (cfg.get("role") or "") == "MASTER":
+            try:
+                from core import ssl_vpn
+                time.sleep(1.5)
+                ssl_vpn.refresh_for_wan_vip()
+            except Exception as exc:
+                database.add_log("WARN", details="HA SSL VPN VIP refresh: %s" % exc)
+            try:
+                from core import rules_engine, network_manager
+                rules_engine.sync_all_rules()
+                network_manager.ensure_nat_rules()
+            except Exception:
+                pass
+        if (cfg.get("role") or "") == "MASTER":
+            start_sync()
+            peer = (cfg.get("sync_peer") or cfg.get("peer_ip") or "").strip()
+            auth_pass = (cfg.get("auth_pass") or "").strip()
+            if peer:
+                try:
+                    ensure_peer_ssh_access(peer, auth_pass)
+                except Exception:
+                    pass
+            if peer and (cfg.get("peer_hostkey") or "").strip():
+                try:
+                    _do_sync(peer)
+                except Exception:
+                    pass
+        return True, "keepalived restarted"
+    return False, err or out
+
+
+def _start_session_sync(cfg):
+    """Keep existing connections across failover. A missing daemon leaves VRRP running."""
+    try:
+        from core.session_sync import install_session_sync
+        from core.platform import run as platform_run
+        iface = cfg.get("interface") or "eth1"
+        peer = (cfg.get("peer_ip") or cfg.get("sync_peer") or "").strip()
+        ok, out, _ = platform_run(["ip", "-4", "-o", "addr", "show", "dev", iface])
+        local_ip = ""
+        if ok and out:
+            local_ip = out.split()[3].split("/")[0]
+        sync_ok, sync_msg = install_session_sync(local_ip, peer, iface)
+        database.set_setting("ha_session_sync", "1" if sync_ok else "0")
+        database.set_setting("ha_session_sync_msg", sync_msg)
+        database.add_log("INFO" if sync_ok else "WARN", details="HA session sync: " + sync_msg)
+    except Exception as exc:
+        database.set_setting("ha_session_sync", "0")
+        database.set_setting("ha_session_sync_msg", str(exc))
+        database.add_log("WARN", details="HA session sync: " + str(exc))
+
+
+def stop_ha():
+    """Stop keepalived (removes Virtual IP from this node)."""
+    run(["systemctl", "stop", "keepalived"])
+    database.add_log("WARN", details="HA keepalived stopped")
+    return True, "keepalived stopped"
+
+
+def is_active_node():
+    """True when this box should own VLAN gateway IPs and VPN services.
+
+    HA off → always active. With HA, the node that holds the VIP is active.
+    If keepalived is not running yet, fall back to the configured MASTER role.
+    """
+    cfg = database.get_ha_config() or {}
+    if not cfg.get("enabled"):
+        return True
+    vip = (cfg.get("virtual_ip") or "").strip()
+    if IS_LINUX and vip:
+        ok, out, _ = run(["ip", "addr", "show"])
+        if vip in (out or ""):
+            return True
+        ok_k, out_k, _ = run(["systemctl", "is-active", "keepalived"])
+        if ok_k and (out_k or "").strip() == "active":
+            return False
+    return (cfg.get("role") or "") == "MASTER"
+
+
+def ensure_notify_script():
+    """Rewrite /etc/keepalived/fguard-notify.sh after OTA so both nodes get VPN activate."""
+    if not IS_LINUX:
+        return False
+    try:
+        _write_notify_script()
+        return True
+    except Exception:
+        return False
+
+
+def activate_failover_services():
+    """Bring up VLANs and VPNs after this node becomes VRRP MASTER."""
+    from core import bov_manager, network_manager, ssl_vpn
+
+    # WAN VIP must move with LAN VIP — regenerate keepalived if Sync only
+    # updated the DB and never rewrote AEGIS_HA_WAN on this BACKUP.
+    try:
+        ok_w, msg_w = ensure_wan_vip_on_active()
+        if not ok_w:
+            database.add_log("WARN", details="HA MASTER WAN VIP: %s" % msg_w)
+    except Exception as exc:
+        database.add_log("WARN", details="HA MASTER WAN VIP ensure failed: %s" % exc)
+
+    try:
+        # persist=False: never netplan-apply on failover — that stripped the
+        # node LAN IP and left only the VIP (e.g. 10.16.0.254) on the NIC.
+        network_manager.apply_vlans(persist=False)
+    except Exception as exc:
+        database.add_log("WARN", details="HA MASTER VLAN apply failed: %s" % exc)
+
+    try:
+        bov_manager.apply_ipsec_tunnels()
+    except Exception as exc:
+        database.add_log("WARN", details="HA MASTER IPSec apply failed: %s" % exc)
+
+    try:
+        bov_manager.restore_tunnels_on_boot()
+    except Exception as exc:
+        database.add_log("WARN", details="HA MASTER tunnel restore failed: %s" % exc)
+
+    # Force every enabled tunnel up — restore alone can skip already-written confs.
+    for tunnel in database.get_bov_tunnels():
+        if not tunnel.get("enabled", 1):
+            continue
+        try:
+            ok, msg = bov_manager.connect_tunnel(tunnel)
+            if not ok:
+                database.add_log(
+                    "WARN",
+                    details="HA MASTER tunnel %s: %s" % (tunnel.get("name"), msg),
+                )
+        except Exception as exc:
+            database.add_log(
+                "WARN",
+                details="HA MASTER tunnel %s failed: %s" % (tunnel.get("name"), exc),
+            )
+
+    try:
+        cfg = database.get_ssl_vpn_config() or {}
+        wants = int(cfg.get("enabled") or 0) == 1 or (cfg.get("status") or "") == "Running"
+        if wants and (cfg.get("ca_cert") or cfg.get("server_cert")):
+            _materialize_ssl_vpn_pki(cfg)
+            ssl_vpn.write_auth_script()
+            ok, msg = ssl_vpn.refresh_for_wan_vip()
+            if not ok:
+                ok, msg = ssl_vpn.start_server()
+            if not ok:
+                database.add_log("WARN", details="HA MASTER SSL VPN start failed: %s" % msg)
+    except Exception as exc:
+        database.add_log("WARN", details="HA MASTER SSL VPN start failed: %s" % exc)
+
+    try:
+        bov_manager.pin_ipsec_nat_rules()
+    except Exception:
+        pass
+
+    # Mail / DNAT / PAT must land on the node that now holds the WAN VIP.
+    try:
+        from core import rules_engine
+        rules_engine.sync_all_rules()
+    except Exception as exc:
+        database.add_log("WARN", details="HA MASTER firewall sync failed: %s" % exc)
+    try:
+        network_manager.ensure_nat_rules()
+    except Exception as exc:
+        database.add_log("WARN", details="HA MASTER NAT ensure failed: %s" % exc)
+    # sync_all_rules already restores SSL datapath; call again in case SSL
+    # started just above and status was not Running yet during sync.
+    try:
+        ssl_vpn.ensure_ssl_vpn_datapath()
+    except Exception as exc:
+        database.add_log("WARN", details="HA MASTER SSL datapath failed: %s" % exc)
+
+    tunnels = database.get_bov_tunnels()
+    database.add_log(
+        "WARN",
+        details="HA: became MASTER — VLAN/VPN/NAT activated (%d tunnels)" % len(tunnels),
+    )
+
+
+def _materialize_ssl_vpn_pki(cfg):
+    """Write synced SSL VPN cert blobs to disk so OpenVPN/PKI helpers can find them."""
+    from core.ssl_vpn import PKI_DIR
+    os.makedirs(PKI_DIR, mode=0o700, exist_ok=True)
+    mapping = {
+        "ca.crt": cfg.get("ca_cert") or "",
+        "server.crt": cfg.get("server_cert") or "",
+        "server.key": cfg.get("server_key") or "",
+        "dh.pem": cfg.get("dh_params") or "",
+        "ta.key": cfg.get("ta_key") or "",
+    }
+    for name, body in mapping.items():
+        if not (body or "").strip():
+            continue
+        path = os.path.join(PKI_DIR, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(body if body.endswith("\n") else body + "\n")
+        mode = 0o600 if name.endswith(".key") else 0o644
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+def demote_failover_services():
+    """Standby / FAULT: drop VPN daemons and VLAN IPs so the active MASTER owns them."""
+    from core import bov_manager, network_manager, ssl_vpn
+
+    # Drop a WAN VIP we may have force-added on promote; VRRP also clears its own.
+    try:
+        cfg = database.get_ha_config() or {}
+        wan_vip = (cfg.get("wan_virtual_ip") or "").strip()
+        wan_iface = _resolve_wan_iface(cfg)
+        wan_mask = int(cfg.get("wan_virtual_ip_mask") or 24)
+        if wan_vip and wan_iface:
+            run([
+                "ip", "addr", "del", "%s/%s" % (wan_vip, wan_mask), "dev", wan_iface,
+            ], timeout=10)
+    except Exception:
+        pass
+
+    try:
+        ssl_vpn.stop_server()
+    except Exception:
+        pass
+
+    for tunnel in database.get_bov_tunnels():
+        try:
+            bov_manager.disconnect_tunnel(tunnel)
+        except Exception:
+            pass
+
+    try:
+        network_manager.release_vlan_addresses()
+    except Exception as exc:
+        database.add_log("WARN", details="HA BACKUP VLAN release failed: %s" % exc)
+
+    database.add_log("INFO", details="HA: became BACKUP — VLAN/VPN demoted")
+
+
+def get_ha_status():
+    """Return current HA/VRRP status."""
+    status = {
+        "keepalived_active": False,
+        "current_role": "unknown",
+        "virtual_ip_held": False,
+        "wan_virtual_ip_held": False,
+        "inbound_vpn_ready": False,
+        "wan_vip_hint": "",
+        "peer_reachable": False,
+        "peer_latency_ms": 0,
+        "full_policy": database.get_setting("ha_full_policy", "0") == "1",
+        "session_sync": database.get_setting("ha_session_sync", "0") == "1",
+        "session_sync_msg": database.get_setting("ha_session_sync_msg", "") or "",
+        "last_sync_ok": database.get_setting("ha_last_sync_ok", "") == "1",
+        "last_sync_at": database.get_setting("ha_last_sync_at", "") or "",
+        "last_sync_msg": database.get_setting("ha_last_sync_msg", "") or "",
+    }
+
+    if not IS_LINUX:
+        return status
+
+    ok, out, _ = run(["systemctl", "is-active", "keepalived"])
+    status["keepalived_active"] = ok and out.strip() == "active"
+
+    # Check if we hold the VIP
+    cfg = database.get_ha_config()
+    vip = cfg.get("virtual_ip", "")
+    wan_vip = (cfg.get("wan_virtual_ip") or "").strip()
+    ok2, out2, _ = run(["ip", "addr", "show"])
+    addrs = out2 or ""
+    if vip:
+        status["virtual_ip_held"] = vip in addrs
+    if wan_vip:
+        status["wan_virtual_ip_held"] = wan_vip in addrs
+        if status["wan_virtual_ip_held"]:
+            status["inbound_vpn_ready"] = True
+            status["wan_vip_hint"] = (
+                "WAN VIP is on this node — ISP port forward must target %s"
+                % wan_vip
+            )
+        elif status["keepalived_active"] and not keepalived_has_wan_instance():
+            status["wan_vip_hint"] = (
+                "WAN VIP %s is in the database but keepalived has no AEGIS_HA_WAN "
+                "instance. Click Apply / Start HA on this node (Hyper-V: MAC "
+                "spoofing on WAN NIC)."
+                % wan_vip
+            )
+        elif status["keepalived_active"]:
+            status["wan_vip_hint"] = (
+                "WAN VIP is configured but not held here. ISP forward to %s "
+                "will drop until this node shows Holding (Hyper-V: enable MAC "
+                "address spoofing on the WAN NIC)."
+                % wan_vip
+            )
+        else:
+            status["wan_vip_hint"] = (
+                "Apply / Start HA so this node can hold WAN VIP %s before "
+                "ISP port forwards will deliver VPN packets."
+                % wan_vip
+            )
+    else:
+        status["wan_vip_hint"] = (
+            "No WAN VIP set. Port-forward to the node WAN IP only works on "
+            "this box; failover will not keep the same inbound endpoint."
+        )
+
+    # Detect current role from keepalived state
+    ok3, state_out, _ = run(["bash", "-c",
+        "journalctl -u keepalived -n 20 --no-pager 2>/dev/null | grep -oE 'MASTER|BACKUP|FAULT' | tail -1"])
+    if ok3 and state_out.strip():
+        status["current_role"] = state_out.strip()
+    elif status["virtual_ip_held"] or status["wan_virtual_ip_held"]:
+        status["current_role"] = "MASTER"
+    else:
+        status["current_role"] = cfg.get("role", "unknown")
+
+    ok_ct, out_ct, _ = run(["systemctl", "is-active", "conntrackd"])
+    if ok_ct and out_ct.strip() == "active":
+        status["session_sync"] = True
+
+    # Ping peer
+    peer = cfg.get("peer_ip", "")
+    if peer:
+        try:
+            result = subprocess.run(
+                ["ping", "-c", "1", "-W", "2", peer],
+                capture_output=True, text=True, timeout=4
+            )
+            status["peer_reachable"] = result.returncode == 0
+            if status["peer_reachable"]:
+                for line in result.stdout.splitlines():
+                    if "time=" in line:
+                        status["peer_latency_ms"] = int(float(line.split("time=")[1].split()[0]))
+        except Exception:
+            pass
+
+    return status
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Config sync (MASTER → BACKUP)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_sync_thread = None
+_sync_running = False
+
+
+def start_sync():
+    """Start background config sync thread (MASTER only, and only when HA is on)."""
+    global _sync_thread, _sync_running
+    cfg = database.get_ha_config()
+    if not cfg.get("enabled") or not cfg.get("sync_enabled") or cfg.get("role") != "MASTER":
+        return
+    if not (cfg.get("sync_peer") or cfg.get("peer_ip")):
+        return
+    if _sync_running:
+        return
+    _sync_running = True
+    _sync_thread = threading.Thread(target=_sync_loop, daemon=True)
+    _sync_thread.start()
+
+
+def stop_sync():
+    global _sync_running
+    _sync_running = False
+
+
+def sync_now():
+    """Perform immediate config sync to peer. MASTER only."""
+    cfg = database.get_ha_config()
+    if (cfg.get("role") or "") != "MASTER":
+        return False, "Only the MASTER node pushes policy to the peer"
+    peer = (cfg.get("sync_peer") or cfg.get("peer_ip") or "").strip()
+    if not peer:
+        return False, "No sync peer configured"
+    return _do_sync(peer)
+
+
+def parse_host_key(text):
+    """Accept 'ssh-ed25519 AAAA...' or a full ssh-keyscan line."""
+    parts = (text or "").strip().split()
+    if len(parts) >= 3 and parts[1] in HOST_KEY_TYPES:
+        parts = parts[1:3]
+    if len(parts) != 2 or parts[0] not in HOST_KEY_TYPES:
+        raise ValueError("Peer host key must be one line: ssh-ed25519 AAAA...")
+    keytype, blob = parts
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except Exception as exc:
+        raise ValueError("Peer host key is not valid base64") from exc
+    if len(raw) < 16:
+        raise ValueError("Peer host key is too short")
+    return keytype, blob
+
+
+def fetch_peer_host_key(peer_ip):
+    """Read the peer SSH host key with ssh-keyscan. No manual paste needed."""
+    peer = (peer_ip or "").strip()
+    try:
+        ipaddress.ip_address(peer)
+    except ValueError as exc:
+        raise ValueError("HA peer must be an IP address") from exc
+    if not IS_LINUX:
+        raise ValueError("Peer host key discovery requires Linux")
+    ok, out, err = run(
+        ["ssh-keyscan", "-t", "ed25519", "-T", "5", peer],
+        timeout=15,
+    )
+    text = (out or "").strip()
+    if not ok or not text:
+        detail = (err or out or "no response").strip()
+        raise ValueError(
+            "Could not read the peer SSH host key from %s. Is SSH up on the backup? (%s)"
+            % (peer, detail[:160])
+        )
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        keytype, blob = parse_host_key(line)
+        return "%s %s" % (keytype, blob)
+    raise ValueError("Peer at %s did not return an ssh-ed25519 host key" % peer)
+
+
+def ensure_peer_host_key(peer_ip, host_key=""):
+    """Use a pasted key when present, otherwise discover it from the peer IP."""
+    key = (host_key or "").strip()
+    if key:
+        return " ".join(parse_host_key(key))
+    return fetch_peer_host_key(peer_ip)
+
+
+def parse_ssh_pubkey(text):
+    """Accept one OpenSSH public key line (optionally with a trailing comment)."""
+    parts = (text or "").strip().split()
+    if len(parts) < 2 or parts[0] not in HOST_KEY_TYPES:
+        raise ValueError("SSH public key must look like: ssh-ed25519 AAAA...")
+    keytype, blob = parts[0], parts[1]
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except Exception as exc:
+        raise ValueError("SSH public key is not valid base64") from exc
+    if len(raw) < 16:
+        raise ValueError("SSH public key is too short")
+    comment = " ".join(parts[2:]).strip() or HA_TRUST_MARKER
+    return "%s %s %s" % (keytype, blob, comment)
+
+
+def auth_pass_matches(presented, expected):
+    presented = (presented or "").strip()
+    expected = (expected or "").strip()
+    if not presented or not expected:
+        return False
+    if expected == DEFAULT_VRRP_PASSWORD:
+        return False
+    return hmac.compare_digest(presented, expected)
+
+
+def ensure_local_ssh_identity():
+    """Create /root/.ssh/id_ed25519 when missing and return the public key line."""
+    if not IS_LINUX:
+        raise ValueError("SSH identity setup requires Linux")
+    os.makedirs(SSH_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(SSH_DIR, 0o700)
+    except OSError:
+        pass
+    if not os.path.isfile(SSH_KEY_PATH) or not os.path.isfile(SSH_PUB_PATH):
+        ok, _, err = run(
+            [
+                "ssh-keygen", "-t", "ed25519", "-N", "",
+                "-f", SSH_KEY_PATH, "-C", HA_TRUST_MARKER, "-q",
+            ],
+            timeout=30,
+        )
+        if not ok:
+            raise ValueError("Could not create the HA SSH key (%s)" % ((err or "ssh-keygen failed")[:160]))
+    with open(SSH_PUB_PATH, "r", encoding="utf-8") as handle:
+        return parse_ssh_pubkey(handle.read())
+
+
+def _rewrite_permit_root_login(path):
+    """Force PermitRootLogin prohibit-password in one sshd config file."""
+    if not os.path.isfile(path):
+        return False
+    with open(path, "r", encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    updated = []
+    found = False
+    changed = False
+    for line in lines:
+        raw = line.strip()
+        active = raw[1:].strip() if raw.startswith("#") else raw
+        if active.lower().startswith("permitrootlogin"):
+            found = True
+            if raw.startswith("#") or (
+                "prohibit-password" not in active.lower()
+                and "without-password" not in active.lower()
+            ):
+                updated.append("PermitRootLogin prohibit-password")
+                changed = True
+            else:
+                updated.append("PermitRootLogin prohibit-password")
+                if line.strip() != "PermitRootLogin prohibit-password":
+                    changed = True
+        else:
+            updated.append(line)
+    if not found and os.path.basename(path) == "sshd_config":
+        updated.append("PermitRootLogin prohibit-password")
+        changed = True
+    if changed:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(updated) + "\n")
+    return changed
+
+
+def ensure_root_key_login():
+    """Allow root SSH with keys only. OpenSSH uses the FIRST PermitRootLogin."""
+    if not IS_LINUX:
+        return False
+    conf = "/etc/ssh/sshd_config"
+    drop_in_dir = "/etc/ssh/sshd_config.d"
+    drop_in = os.path.join(drop_in_dir, "00-fguard-ha.conf")
+    changed = False
+    try:
+        os.makedirs(drop_in_dir, exist_ok=True)
+        if _rewrite_permit_root_login(conf):
+            changed = True
+        if os.path.isdir(drop_in_dir):
+            for name in sorted(os.listdir(drop_in_dir)):
+                if not name.endswith(".conf"):
+                    continue
+                if _rewrite_permit_root_login(os.path.join(drop_in_dir, name)):
+                    changed = True
+        desired = "PermitRootLogin prohibit-password\n"
+        current = ""
+        if os.path.isfile(drop_in):
+            with open(drop_in, "r", encoding="utf-8") as handle:
+                current = handle.read()
+        if current != desired:
+            with open(drop_in, "w", encoding="utf-8") as handle:
+                handle.write(desired)
+            changed = True
+        for stale in ("99-fguard-ha.conf", "zz-fguard-ha.conf"):
+            stale_path = os.path.join(drop_in_dir, stale)
+            if os.path.isfile(stale_path):
+                try:
+                    os.remove(stale_path)
+                    changed = True
+                except OSError:
+                    pass
+        if changed:
+            run(["sshd", "-t"], timeout=10)
+            run(["systemctl", "restart", "ssh"], timeout=20)
+            run(["systemctl", "restart", "sshd"], timeout=20)
+    except Exception:
+        return False
+    return changed
+
+
+def install_authorized_pubkey(pubkey):
+    """Append a peer public key to root authorized_keys when it is new."""
+    line = parse_ssh_pubkey(pubkey)
+    blob = line.split()[1]
+    os.makedirs(SSH_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(SSH_DIR, 0o700)
+    except OSError:
+        pass
+    existing = ""
+    if os.path.isfile(AUTHORIZED_KEYS):
+        with open(AUTHORIZED_KEYS, "r", encoding="utf-8") as handle:
+            existing = handle.read()
+    for raw in existing.splitlines():
+        parts = raw.strip().split()
+        if len(parts) >= 2 and parts[1] == blob:
+            ensure_root_key_login()
+            return False, "SSH trust already installed"
+    with open(AUTHORIZED_KEYS, "a", encoding="utf-8") as handle:
+        if existing and not existing.endswith("\n"):
+            handle.write("\n")
+        handle.write(line + "\n")
+    try:
+        os.chmod(AUTHORIZED_KEYS, 0o600)
+    except OSError:
+        pass
+    # Ownership must be root for sshd to accept the file.
+    try:
+        os.chown(SSH_DIR, 0, 0)
+        os.chown(AUTHORIZED_KEYS, 0, 0)
+    except OSError:
+        pass
+    ensure_root_key_login()
+    return True, "SSH trust installed"
+
+
+def accept_peer_trust(auth_pass, pubkey):
+    """Backup side: install the master's public key when the VRRP password matches."""
+    cfg = database.get_ha_config() or {}
+    expected = (cfg.get("auth_pass") or "").strip()
+    if not auth_pass_matches(auth_pass, expected):
+        raise ValueError(
+            "HA auth password does not match this node. Save the same Auth Password on both nodes first."
+        )
+    # Open root key login BEFORE writing authorized_keys / restarting sshd.
+    ensure_root_key_login()
+    _, message = install_authorized_pubkey(pubkey)
+    # install_authorized_pubkey also calls ensure_root_key_login; wait until sshd listens again.
+    for _ in range(10):
+        ok, _, _ = run(["bash", "-lc", "ss -lnt | grep -q ':22 '"], timeout=5)
+        if ok:
+            break
+        time.sleep(0.5)
+    return message
+
+
+def _peer_web_port():
+    try:
+        return int(database.get_setting("web_ui_port", "8080") or "8080")
+    except (TypeError, ValueError):
+        return 8080
+
+
+def _ssl_no_verify():
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def push_peer_trust(peer_ip, auth_pass, pubkey=None, timeout=12):
+    """Ask the peer web UI to install this node's SSH public key."""
+    peer = (peer_ip or "").strip()
+    try:
+        ipaddress.ip_address(peer)
+    except ValueError as exc:
+        raise ValueError("HA peer must be an IP address") from exc
+    password = (auth_pass or "").strip()
+    if not password or password == DEFAULT_VRRP_PASSWORD:
+        raise ValueError("Set a shared Auth Password on both nodes before SSH trust can be automatic")
+    key = parse_ssh_pubkey(pubkey or ensure_local_ssh_identity())
+    port = _peer_web_port()
+    payload = json.dumps({"auth_pass": password, "pubkey": key}).encode("utf-8")
+    errors = []
+    for scheme in ("https", "http"):
+        url = "%s://%s:%s/api/ha/trust" % (scheme, peer, port)
+        request = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "FGUARD-HA",
+            },
+            method="POST",
+        )
+        try:
+            kwargs = {"timeout": timeout}
+            if scheme == "https":
+                kwargs["context"] = _ssl_no_verify()
+            with urllib.request.urlopen(request, **kwargs) as response:
+                body = response.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                data = {}
+            return True, (data.get("message") or "SSH trust installed on peer")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                detail = str(exc)
+            try:
+                parsed = json.loads(detail)
+                detail = parsed.get("detail") or parsed.get("message") or detail
+            except Exception:
+                pass
+            errors.append("%s (%s)" % (scheme, (detail or str(exc))[:160]))
+            if exc.code in (400, 401, 403):
+                break
+        except Exception as exc:
+            errors.append("%s (%s)" % (scheme, str(exc)[:160]))
+    raise ValueError(
+        "Could not install SSH trust on %s. Update both nodes first and use the same Auth Password. %s"
+        % (peer, "; ".join(errors)[:200])
+    )
+
+
+def peer_ssh_probe(peer_ip, timeout=8):
+    """Return (ok, detail) for BatchMode SSH to the peer."""
+    peer = (peer_ip or "").strip()
+    try:
+        ipaddress.ip_address(peer)
+    except ValueError:
+        return False, "HA peer must be an IP address"
+    command = [
+        "ssh",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=%s" % KNOWN_HOSTS,
+        "-o", "CheckHostIP=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "BatchMode=yes",
+        "-o", "IdentityFile=%s" % SSH_KEY_PATH,
+        "-o", "IdentitiesOnly=yes",
+        "root@%s" % peer,
+        "true",
+    ]
+    ok, out, err = run(command, timeout=timeout)
+    detail = (err or out or "").strip()
+    return bool(ok), detail
+
+
+def peer_ssh_ready(peer_ip, timeout=8):
+    """True when BatchMode SSH to the peer already works."""
+    ok, _ = peer_ssh_probe(peer_ip, timeout=timeout)
+    return ok
+
+
+def wait_peer_ssh_ready(peer_ip, attempts=8, delay_sec=1.5):
+    """Retry SSH after the peer reloads sshd while accepting trust."""
+    last = ""
+    for _ in range(max(1, int(attempts))):
+        ok, detail = peer_ssh_probe(peer_ip)
+        if ok:
+            return True, ""
+        last = detail
+        time.sleep(delay_sec)
+    return False, last
+
+
+def ensure_peer_ssh_access(peer_ip, auth_pass="", host_key=""):
+    """Discover the peer host key and install SSH login trust. MASTER only."""
+    cfg = database.get_ha_config() or {}
+    if (cfg.get("role") or "") != "MASTER":
+        raise ValueError("Only the MASTER node sets up SSH trust to the backup")
+    peer = (peer_ip or "").strip()
+    key = ensure_peer_host_key(peer, host_key)
+    write_known_hosts(peer, key)
+    ensure_local_ssh_identity()
+    ensure_root_key_login()
+    ok, _ = wait_peer_ssh_ready(peer, attempts=2, delay_sec=0.5)
+    if ok:
+        return key, "SSH trust already works"
+    _, message = push_peer_trust(peer, auth_pass)
+    # Backup rewrites sshd and restarts ssh while answering /api/ha/trust.
+    ok, detail = wait_peer_ssh_ready(peer, attempts=10, delay_sec=1.5)
+    if not ok:
+        hint = detail[:180] if detail else "no SSH error detail"
+        raise ValueError(
+            "Peer accepted the SSH key but login still failed on %s (%s). "
+            "Update the BACKUP to 1.0.78+, confirm sshd -T | grep permitrootlogin "
+            "is prohibit-password, then Save again."
+            % (peer, hint)
+        )
+    return key, message
+
+
+def known_hosts_line(host, host_key):
+    peer = (host or "").strip()
+    try:
+        ipaddress.ip_address(peer)
+    except ValueError as exc:
+        raise ValueError("HA peer must be an IP address") from exc
+    keytype, blob = parse_host_key(host_key)
+    return "%s %s %s\n" % (peer, keytype, blob)
+
+
+def rsync_rsh(known_hosts=KNOWN_HOSTS):
+    """ssh command rsync runs. Host keys are checked against a pinned file."""
+    return (
+        "ssh -o StrictHostKeyChecking=yes "
+        "-o UserKnownHostsFile=%s "
+        "-o CheckHostIP=yes -o ConnectTimeout=5 -o BatchMode=yes "
+        "-o IdentityFile=%s -o IdentitiesOnly=yes"
+        % (known_hosts, SSH_KEY_PATH)
+    )
+
+
+def write_known_hosts(peer_ip, host_key, path=None):
+    path = path or KNOWN_HOSTS
+    line = known_hosts_line(peer_ip, host_key)
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(line)
+    return line
+
+
+def _do_sync(peer_ip):
+    """Rsync FGUARD config and database to the peer.
+
+    Copies the directory this process is running from. Live boxes use
+    /opt/aegisguard. --delete is not used, so a peer is never wiped.
+    The peer SSH host key must already be saved. Sync refuses any other key.
+    """
+    if not IS_LINUX:
+        return False, "Sync requires Linux"
+    cfg = database.get_ha_config()
+    if (cfg.get("role") or "") != "MASTER":
+        return False, "Only the MASTER node pushes policy to the peer"
+    try:
+        ipaddress.ip_address((peer_ip or "").strip())
+    except ValueError:
+        return False, "HA peer must be an IP address"
+    host_key = (cfg.get("peer_hostkey") or "").strip()
+    auth_pass = (cfg.get("auth_pass") or "").strip()
+    try:
+        host_key, _ = ensure_peer_ssh_access(peer_ip, auth_pass, host_key)
+        if host_key != (cfg.get("peer_hostkey") or "").strip():
+            database.save_ha_config(peer_hostkey=host_key)
+    except ValueError as exc:
+        _record_sync(False, str(exc))
+        return False, str(exc)
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    from core.parity import export_policy, full_policy_enabled, rsync_excludes
+    full_policy = full_policy_enabled()
+    if full_policy:
+        export_policy(base)
+    if not base.endswith("/"):
+        base += "/"
+    remote = "root@%s:%s" % (peer_ip.strip(), base)
+    command = ["rsync", "-az"]
+    for name in rsync_excludes(full_policy):
+        command.append("--exclude=%s" % name)
+    command += ["-e", rsync_rsh(), base, remote]
+    ok, _, err = run(command, timeout=60)
+
+    if ok:
+        reload_ok, _, reload_err = run(ssh_reload_command(peer_ip), timeout=30)
+        message = "Synced policy to %s" % peer_ip
+        if full_policy:
+            message = "Synced full policy clone to %s" % peer_ip
+        if not reload_ok and reload_err:
+            message += " (peer reload: %s)" % reload_err.strip()[:120]
+        _record_sync(True, message)
+        database.add_log("INFO", details="HA sync completed to %s" % peer_ip)
+        return True, message
+    _record_sync(False, err or "sync failed")
+    return False, err
+
+
+def _record_sync(ok, message):
+    database.set_setting("ha_last_sync_ok", "1" if ok else "0")
+    database.set_setting("ha_last_sync_at", datetime.now().isoformat(timespec="seconds"))
+    database.set_setting("ha_last_sync_msg", (message or "")[:240])
+
+
+def ssh_reload_command(peer_ip):
+    """Ask the backup to import ha-policy.json and reload the live unit."""
+    remote = (
+        "ROOT=/opt/fguard; "
+        "[ -d /opt/aegisguard ] && [ ! -d /opt/fguard ] && ROOT=/opt/aegisguard; "
+        "cd \"$ROOT\" && "
+        "python3 -c \"from core.parity import import_policy_on_backup; "
+        "from core import rules_engine, network_manager; "
+        "from core import ha_manager; "
+        "ok=import_policy_on_backup(); "
+        "(rules_engine.sync_all_rules(), network_manager.ensure_nat_rules(), "
+        "ha_manager.reload_keepalived_config()) if ok else None\"; "
+        "systemctl reload aegisguard 2>/dev/null || "
+        "systemctl reload fguard 2>/dev/null || "
+        "systemctl restart aegisguard 2>/dev/null || "
+        "systemctl restart fguard 2>/dev/null || true"
+    )
+    return [
+        "ssh",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=%s" % KNOWN_HOSTS,
+        "-o", "CheckHostIP=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "BatchMode=yes",
+        "-o", "IdentityFile=%s" % SSH_KEY_PATH,
+        "-o", "IdentitiesOnly=yes",
+        "root@%s" % peer_ip.strip(),
+        remote,
+    ]
+
+
+def _sync_loop():
+    while _sync_running:
+        cfg = database.get_ha_config()
+        interval = cfg.get("sync_interval", 30)
+        peer = (cfg.get("sync_peer") or cfg.get("peer_ip") or "").strip()
+        if peer and cfg.get("sync_enabled"):
+            try:
+                _do_sync(peer)
+            except Exception:
+                pass
+        time.sleep(interval)
