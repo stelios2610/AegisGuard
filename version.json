@@ -26,7 +26,7 @@
     "Updater: prefer GitHub raw mirrors before sticky jsDelivr @main edges."
   ],
   "date": "2026-12-13",
-  "sha256": "f7636c7ba5ce59a24e7db00de1abbba008da69829295ad428b56de34c2ddee25",
+  "sha256": "bc5eb0db6b155b22ab7cdab1dfa780334a144b3f7ada3e8e935297b44b3aab0c",
   "url": "https://cdn.jsdelivr.net/gh/stelios2610/test-fguard@main/fguard-1.0.99.zip",
   "version": "1.0.99"
 }
