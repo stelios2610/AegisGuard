@@ -11,7 +11,7 @@
     "SSL/IPsec SNAT: use LAN VIP only while this node holds it (fixes SSL->LAN after failover).",
     "HA promote: GARP for LAN VIP + proxy-ARP for peer node IP so LAN hosts using .1 gateway still reach servers.",
     "HA failback: absorb newer peer ha-policy.json (stamp-only, no --delete) so failover edits survive.",
-    "Zones: OPTIONAL acts like DMZ — own subnet only, blocked from other internals and firewall web/SSH (DHCP/DNS only).",
+    "Zones: OPTIONAL is WatchGuard-style — Trusted/LAN may reach Optional by default; Optional cannot initiate to Trusted; DMZ stays bidirectional locked; no firewall web/SSH from Optional/DMZ (DHCP/DNS only).",
     "HA/IPsec: after failover rewrite table-220 routes to use held LAN VIP as src (fixes S2S up but no traffic).",
     "Web startup: HA activate/S2S restore runs in background so nginx does not 502 while swanctl blocks.",
     "post-update: stop leftover uvicorn by venv cmdline, not pkill -f that can kill the updater shell.",
